@@ -2,6 +2,31 @@
 
 Analyze the target repository's frontend codebase and instrument user journeys using the JourneyTracker pattern. This skill maps user-facing flows, creates journey definitions, and adds instrumentation calls at the correct component boundaries.
 
+## Step 0 — Gather Context
+
+Before writing any code, ask the user the following questions. Wait for answers before proceeding.
+
+1. **Sentry DSN**: "Do you have a Sentry DSN for this app, or should I set up a placeholder? (The DSN is safe to commit — it only allows sending events.)"
+
+2. **Framework**: Attempt to auto-detect by reading `package.json` and project structure. Confirm with the user: "I detected [framework]. Is that correct?" If ambiguous, ask: "What framework does this app use? (Next.js / Vite+React / Vue / plain TS)"
+
+3. **User journeys**: "What are the key user journeys to track? Examples:
+   - `page-load` — page load to interactive
+   - `authenticate:login` / `authenticate:register` — auth flows
+   - `data-save` — save operation latency
+   - `share:invite` / `share:link` — sharing flows
+   - `checkout` — multi-step purchase flow
+
+   List your journeys, or describe the main user flows and I'll propose journey types."
+
+4. **State management**: "How does this app manage state? (React hooks/context, Redux, Zustand, Effector, signals, etc.) This affects how I wire up journey tracking."
+
+5. **Error boundaries**: "Does the app already have error boundaries or a global error handler? Should I add/update one with `captureError()`?"
+
+6. **Existing telemetry**: "Is there any existing Sentry or telemetry setup I should be aware of or replace?"
+
+Once you have answers, output a plan covering files to create/modify, journey types and their span operations, where milestones will be recorded, and how the tracker will be wired. Wait for user approval before proceeding.
+
 ## Prerequisites — Framework-Aware Sentry Setup
 
 Before instrumenting journeys, Sentry must be properly initialized using the **official SDK for the detected framework**. Do NOT use a generic `Sentry.init()` call in a custom component — use the framework's prescribed config files.
@@ -173,7 +198,8 @@ Create a `lib/telemetry/` directory (not scattered across the codebase) with a b
 lib/telemetry/
   index.ts            # barrel exports
   journey-tracker.ts  # JourneyTracker class + app-specific types
-  sentry-helpers.ts   # withSpan helper
+  sentry-helpers.ts   # withSpan, breadcrumb, captureError helpers
+  span-ops.ts         # shared span operation constants
 ```
 
 ### journey-tracker.ts
@@ -185,36 +211,41 @@ All Sentry imports in the telemetry module must use the **same package** as the 
 
 import * as Sentry from "@sentry/nextjs"; // match the framework SDK
 
-// Define app-specific journey types
-export type AppJourneyType =
-  | "wallet-connect"
-  | "terminal-payment"
-  | "customer-pay"
-  // ... add discovered journeys
+// --- App-specific types (customize per project) ---
 
-// Map journey types to Sentry span operation names
+export type AppJourneyType =
+  | "page-load"
+  | "authenticate"
+  // ... add discovered journeys from Step 0/1
+
 export const APP_JOURNEY_OPS: Record<AppJourneyType, string> = {
-  "wallet-connect": "journey.wallet-connect",
-  "terminal-payment": "journey.terminal-payment",
-  "customer-pay": "journey.customer-pay",
+  "page-load": "journey.page-load",
+  "authenticate": "journey.authenticate",
+  // ... map each type to a Sentry span operation
 };
 
-interface ActiveJourney {
-  type: string;
+// --- Generic JourneyTracker (do not modify) ---
+
+interface ActiveJourney<T> {
+  type: T;
   startedAt: number;
   milestones: Map<string, number>;
   attributes: Record<string, string | number | boolean>;
 }
 
-class JourneyTracker<T extends string = AppJourneyType> {
-  private active = new Map<T, ActiveJourney>();
+export class JourneyTracker<T extends string> {
+  private active = new Map<T, ActiveJourney<T>>();
   private spanOps: Record<T, string>;
 
   constructor(spanOps: Record<T, string>) {
     this.spanOps = spanOps;
   }
 
-  start(type: T, attributes: Record<string, string | number | boolean> = {}, startedAt?: number): void {
+  start(
+    type: T,
+    attributes: Record<string, string | number | boolean> = {},
+    startedAt?: number
+  ): void {
     this.active.set(type, {
       type,
       startedAt: startedAt ?? performance.now(),
@@ -242,7 +273,10 @@ class JourneyTracker<T extends string = AppJourneyType> {
     console.info(`[Journey:${type}] ${name} +${elapsed.toFixed(0)}ms`);
   }
 
-  addAttributes(type: T, attrs: Record<string, string | number | boolean>): void {
+  addAttributes(
+    type: T,
+    attrs: Record<string, string | number | boolean>
+  ): void {
     const journey = this.active.get(type);
     if (!journey) return;
     Object.assign(journey.attributes, attrs);
@@ -253,38 +287,33 @@ class JourneyTracker<T extends string = AppJourneyType> {
     if (!journey) return;
     this.active.delete(type);
 
-    const totalMs = performance.now() - journey.startedAt;
-    const attributes: Record<string, string | number | boolean> = {
-      "journey.type": type,
-      "journey.duration_ms": Math.round(totalMs),
-      ...journey.attributes,
-    };
-    for (const [name, elapsed] of journey.milestones) {
-      attributes[`journey.milestone.${name}_ms`] = Math.round(elapsed);
-    }
+    this._emitSpan(journey, type, { code: 1, message: "ok" });
 
+    // Emit phase spans for each milestone (waterfall visualization)
     const op = this.spanOps[type];
-    const startTimeSec = (performance.timeOrigin + journey.startedAt) / 1000;
-    const endTimeSec = (performance.timeOrigin + performance.now()) / 1000;
-
-    const span = Sentry.startSpanManual(
-      { name: `journey:${type}`, op, attributes, startTime: startTimeSec },
-      (s) => s
-    );
-    span.setStatus({ code: 1, message: "ok" });
-    span.end(endTimeSec);
-
     const phaseOp = `${op}.phase`;
-    const milestoneEntries = [...journey.milestones.entries()].sort((a, b) => a[1] - b[1]);
+    const startTime = (performance.timeOrigin + journey.startedAt) / 1000;
+    const milestoneEntries = [...journey.milestones.entries()].sort(
+      (a, b) => a[1] - b[1]
+    );
+
     for (const [name, elapsed] of milestoneEntries) {
       const phaseSpan = Sentry.startSpanManual(
-        { name, op: phaseOp, attributes: { "journey.type": type }, startTime: startTimeSec },
+        {
+          name,
+          op: phaseOp,
+          attributes: { "journey.type": type },
+          startTime,
+        },
         (s) => s
       );
       phaseSpan.setStatus({ code: 1, message: "ok" });
-      phaseSpan.end((performance.timeOrigin + journey.startedAt + elapsed) / 1000);
+      phaseSpan.end(
+        (performance.timeOrigin + journey.startedAt + elapsed) / 1000
+      );
     }
 
+    const totalMs = performance.now() - journey.startedAt;
     console.info(`[Journey:${type}] completed in ${totalMs.toFixed(0)}ms`);
   }
 
@@ -293,29 +322,18 @@ class JourneyTracker<T extends string = AppJourneyType> {
     if (!journey) return;
     this.active.delete(type);
 
-    const totalMs = performance.now() - journey.startedAt;
-    const attributes: Record<string, string | number | boolean> = {
-      "journey.type": type,
-      "journey.duration_ms": Math.round(totalMs),
-      "journey.failure_reason": reason ?? "unknown",
-      ...journey.attributes,
-    };
-    for (const [name, elapsed] of journey.milestones) {
-      attributes[`journey.milestone.${name}_ms`] = Math.round(elapsed);
-    }
-
-    const op = this.spanOps[type];
-    const startTimeSec = (performance.timeOrigin + journey.startedAt) / 1000;
-    const endTimeSec = (performance.timeOrigin + performance.now()) / 1000;
-
-    const span = Sentry.startSpanManual(
-      { name: `journey:${type}`, op, attributes, startTime: startTimeSec },
-      (s) => s
+    const resolvedReason = reason ?? "unknown";
+    this._emitSpan(
+      journey,
+      type,
+      { code: 2, message: resolvedReason },
+      resolvedReason
     );
-    span.setStatus({ code: 2, message: reason ?? "unknown_error" });
-    span.end(endTimeSec);
 
-    console.info(`[Journey:${type}] failed after ${totalMs.toFixed(0)}ms: ${reason}`);
+    const totalMs = performance.now() - journey.startedAt;
+    console.info(
+      `[Journey:${type}] failed after ${totalMs.toFixed(0)}ms: ${reason}`
+    );
   }
 
   abandon(type: T): void {
@@ -328,9 +346,43 @@ class JourneyTracker<T extends string = AppJourneyType> {
   isActive(type: T): boolean {
     return this.active.has(type);
   }
+
+  private _emitSpan(
+    journey: ActiveJourney<T>,
+    type: T,
+    status: { code: 0 | 1 | 2; message: string },
+    failureReason?: string
+  ): void {
+    const totalMs = performance.now() - journey.startedAt;
+
+    const attributes: Record<string, string | number | boolean> = {
+      "journey.type": type,
+      "journey.duration_ms": Math.round(totalMs),
+      ...journey.attributes,
+    };
+    if (failureReason) {
+      attributes["journey.failure_reason"] = failureReason;
+    }
+    for (const [name, elapsed] of journey.milestones) {
+      attributes[`journey.milestone.${name}_ms`] = Math.round(elapsed);
+    }
+
+    const op = this.spanOps[type];
+    const startTime = (performance.timeOrigin + journey.startedAt) / 1000;
+    const endTime = (performance.timeOrigin + performance.now()) / 1000;
+
+    const span = Sentry.startSpanManual(
+      { name: `journey:${type}`, op, attributes, startTime },
+      (s) => s
+    );
+    span.setStatus(status);
+    span.end(endTime);
+  }
 }
 
-export const journeyTracker = new JourneyTracker<AppJourneyType>(APP_JOURNEY_OPS);
+export const journeyTracker = new JourneyTracker<AppJourneyType>(
+  APP_JOURNEY_OPS
+);
 ```
 
 ### sentry-helpers.ts
@@ -339,7 +391,42 @@ export const journeyTracker = new JourneyTracker<AppJourneyType>(APP_JOURNEY_OPS
 "use client";
 
 import * as Sentry from "@sentry/nextjs"; // match the framework SDK
+import type { SeverityLevel } from "@sentry/nextjs";
 
+/**
+ * Add a breadcrumb to the Sentry timeline. Use for important user actions
+ * that aren't full journeys but provide useful debugging context.
+ */
+export function breadcrumb(
+  category: string,
+  message: string,
+  level: SeverityLevel = "info",
+  data?: Record<string, unknown>
+): void {
+  Sentry.addBreadcrumb({ category, message, level, data });
+}
+
+/**
+ * Report an error to Sentry with optional tags and extra metadata.
+ * Returns the Sentry event ID for reference.
+ *
+ * Use in catch blocks, error boundaries, and global error handlers.
+ */
+export function captureError(
+  error: unknown,
+  tags?: Record<string, string | number | boolean>,
+  extra?: Record<string, unknown>
+): string | undefined {
+  return Sentry.captureException(error, {
+    ...(tags && { tags }),
+    ...(extra && { extra }),
+  });
+}
+
+/**
+ * Wrap a sync or async function in a Sentry performance span.
+ * Automatically sets span status (ok/error) and rethrows errors.
+ */
 export function withSpan<T>(
   name: string,
   op: string,
@@ -351,13 +438,25 @@ export function withSpan<T>(
     try {
       result = fn(span);
     } catch (error) {
-      span.setStatus({ code: 2, message: error instanceof Error ? error.message : "unknown_error" });
+      span.setStatus({
+        code: 2,
+        message: error instanceof Error ? error.message : "unknown_error",
+      });
       throw error;
     }
     if (result instanceof Promise) {
       return result.then(
-        (value) => { span.setStatus({ code: 1, message: "ok" }); return value },
-        (error) => { span.setStatus({ code: 2, message: error instanceof Error ? error.message : "unknown_error" }); throw error }
+        (value) => {
+          span.setStatus({ code: 1, message: "ok" });
+          return value;
+        },
+        (error) => {
+          span.setStatus({
+            code: 2,
+            message: error instanceof Error ? error.message : "unknown_error",
+          });
+          throw error;
+        }
       ) as T;
     }
     span.setStatus({ code: 1, message: "ok" });
@@ -366,15 +465,57 @@ export function withSpan<T>(
 }
 ```
 
+### span-ops.ts
+
+Define shared span operation constants for common categories. Apps extend these with their own operations.
+
+```typescript
+/**
+ * Shared span operation names used across the app.
+ * Apps should extend this with their own domain-specific ops.
+ *
+ * Convention: `<domain>.<action>` (e.g., `api.fetch`, `db.query`)
+ */
+export const SpanOp = {
+  // API / Network
+  API_FETCH: "api.fetch",
+  API_MUTATION: "api.mutation",
+
+  // Storage
+  STORAGE_READ: "storage.read",
+  STORAGE_WRITE: "storage.write",
+
+  // Auth
+  AUTH_LOGIN: "auth.login",
+  AUTH_REGISTER: "auth.register",
+  AUTH_SESSION_RESTORE: "auth.session.restore",
+} as const;
+
+export type SpanOpValue = (typeof SpanOp)[keyof typeof SpanOp];
+```
+
+Customize the operations for the app's domain. For example, a blockchain app might add:
+
+```typescript
+export const SpanOp = {
+  ...SharedSpanOp,
+  BLOCKCHAIN_QUERY: "blockchain.query",
+  BLOCKCHAIN_TX: "blockchain.tx",
+  IPFS_STORE: "ipfs.store",
+} as const;
+```
+
 ### index.ts (barrel export)
 
 ```typescript
-export { journeyTracker } from "./journey-tracker";
+export { journeyTracker, JourneyTracker } from "./journey-tracker";
 export type { AppJourneyType } from "./journey-tracker";
-export { withSpan } from "./sentry-helpers";
+export { withSpan, breadcrumb, captureError } from "./sentry-helpers";
+export { SpanOp } from "./span-ops";
+export type { SpanOpValue } from "./span-ops";
 ```
 
-All consuming code imports from `@/lib/telemetry` — never directly from the tracker or helpers files.
+All consuming code imports from `@/lib/telemetry` — never directly from the internal files.
 
 ## Step 3 — Instrument the Journeys
 
@@ -432,22 +573,83 @@ journeyTracker.complete("wallet-connect");
 ```
 
 ### Pattern: Reclassify
+
 Use `reclassify()` when you start a generic journey and later learn the specific variant:
 ```typescript
-journeyTracker.start("page-load");
-// ... later, when you know which type of page load it is:
-journeyTracker.reclassify("page-load", "page-load-deep-link");
+journeyTracker.start("authenticate");
+// ... later, after checking registration status:
+journeyTracker.reclassify("authenticate", "authenticate:register");
 ```
 
-## Step 4 — Add `withSpan` for Individual Operations
+### Pattern: Effector/Redux/Zustand wiring
+
+For state-manager-driven flows, wire tracking to store events rather than component lifecycle:
+
+```typescript
+// Effector example
+loginFx.watch(() => journeyTracker.start("authenticate"));
+loginFx.doneData.watch(() => journeyTracker.complete("authenticate:login"));
+loginFx.fail.watch(({ error }) =>
+  journeyTracker.fail("authenticate", error.message)
+);
+
+// Redux middleware example
+const journeyMiddleware = (store) => (next) => (action) => {
+  if (action.type === "auth/loginStart") journeyTracker.start("authenticate");
+  if (action.type === "auth/loginSuccess") journeyTracker.complete("authenticate:login");
+  if (action.type === "auth/loginFailure") journeyTracker.fail("authenticate", action.payload);
+  return next(action);
+};
+```
+
+## Step 4 — Add Error Tracking & Breadcrumbs
+
+### Error tracking with `captureError()`
+
+Add `captureError()` calls at error boundaries and catch blocks:
+
+```typescript
+import { captureError } from "@/lib/telemetry";
+
+// In catch blocks
+try {
+  await riskyOperation();
+} catch (error) {
+  captureError(error, { component: "PaymentForm" }, { userId, amount });
+  // handle error in UI...
+}
+
+// In error boundaries (global-error.tsx for Next.js)
+captureError(error, { boundary: "global" });
+```
+
+### Breadcrumbs for debugging context
+
+For important user actions that aren't full journeys but help debug issues:
+
+```typescript
+import { breadcrumb } from "@/lib/telemetry";
+
+breadcrumb("navigation", "User opened settings");
+breadcrumb("user-action", "Clicked export button", "info", { format: "pdf" });
+breadcrumb("state", "Cart updated", "info", { itemCount: 3 });
+```
+
+## Step 5 — Add `withSpan` for Individual Operations
 
 For important async operations within journeys, wrap them with `withSpan`:
 
 ```typescript
 import { withSpan } from "@/lib/telemetry";
 
-const data = await withSpan("fetch-user-profile", "app.fetch.profile", async () => {
+const data = await withSpan("fetch-user-profile", "api.fetch", async () => {
   return api.getUserProfile(userId);
+});
+
+// With the span object for custom attributes
+const result = await withSpan("save-document", "storage.write", async (span) => {
+  span.setAttribute("document.size", content.length);
+  return storage.save(docId, content);
 });
 ```
 
@@ -457,7 +659,7 @@ Use `withSpan` for:
 - File operations (PDF generation, etc.)
 - Any operation taking >100ms
 
-## Step 5 — Create a Test Page
+## Step 6 — Create a Test Page
 
 After instrumentation, create a test page that triggers simulated journeys so the user can verify Sentry receives spans without needing to perform real app flows.
 
@@ -467,40 +669,74 @@ After instrumentation, create a test page that triggers simulated journeys so th
 
 import { useState } from "react";
 import * as Sentry from "@sentry/nextjs";
-import { journeyTracker } from "@/lib/telemetry";
+import { journeyTracker, captureError, breadcrumb } from "@/lib/telemetry";
 
 export default function TestSentryPage() {
   const [log, setLog] = useState<string[]>([]);
-  const addLog = (msg: string) => setLog((prev) => [...prev, `[${new Date().toLocaleTimeString()}] ${msg}`]);
+  const addLog = (msg: string) =>
+    setLog((prev) => [
+      ...prev,
+      `[${new Date().toLocaleTimeString()}] ${msg}`,
+    ]);
 
   const triggerTestError = () => {
     addLog("Sending test error...");
-    Sentry.captureException(new Error("Test error from app"));
+    captureError(new Error("Test error from app"), { source: "test-page" });
     addLog("Sent. Check Sentry Issues.");
+  };
+
+  const triggerTestBreadcrumb = () => {
+    breadcrumb("test", "Test breadcrumb from test page", "info", {
+      timestamp: Date.now(),
+    });
+    addLog("Breadcrumb added. Will appear in next error's timeline.");
   };
 
   const triggerTestJourney = () => {
     addLog("Starting simulated journey...");
     // Use the first journey type from the app's type union
-    journeyTracker.start("wallet-connect", { "journey.test": true });
-    setTimeout(() => { journeyTracker.milestone("wallet-connect", "wallet-selected"); addLog("Milestone: wallet-selected"); }, 200);
-    setTimeout(() => { journeyTracker.milestone("wallet-connect", "account-resolved"); journeyTracker.complete("wallet-connect"); addLog("Journey completed. Check Sentry Performance."); }, 600);
+    journeyTracker.start("page-load", { "journey.test": true });
+    setTimeout(() => {
+      journeyTracker.milestone("page-load", "data-fetched");
+      addLog("Milestone: data-fetched");
+    }, 200);
+    setTimeout(() => {
+      journeyTracker.milestone("page-load", "ui-interactive");
+      journeyTracker.complete("page-load");
+      addLog("Journey completed. Check Sentry Performance.");
+    }, 600);
   };
 
   const triggerFailedJourney = () => {
     addLog("Starting journey that will fail...");
-    journeyTracker.start("customer-pay", { "journey.test": true });
-    setTimeout(() => { journeyTracker.milestone("customer-pay", "transfer-submitted"); }, 300);
-    setTimeout(() => { journeyTracker.fail("customer-pay", "insufficient-funds"); addLog("Journey failed. Check Sentry Performance."); }, 600);
+    journeyTracker.start("authenticate", { "journey.test": true });
+    setTimeout(() => {
+      journeyTracker.milestone("authenticate", "credentials-submitted");
+    }, 300);
+    setTimeout(() => {
+      journeyTracker.fail("authenticate", "invalid-credentials");
+      addLog("Journey failed. Check Sentry Performance.");
+    }, 600);
   };
 
-  const flush = async () => { await Sentry.flush(5000); addLog("Flushed."); };
+  const flush = async () => {
+    await Sentry.flush(5000);
+    addLog("Flushed.");
+  };
 
   return (
     <div style={{ padding: "2rem", fontFamily: "monospace" }}>
       <h1>Sentry Test</h1>
-      <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "1rem" }}>
+      <div
+        style={{
+          display: "flex",
+          gap: "0.5rem",
+          flexWrap: "wrap",
+          marginBottom: "1rem",
+        }}
+      >
         <button onClick={triggerTestError}>Test Error</button>
+        <button onClick={triggerTestBreadcrumb}>Test Breadcrumb</button>
         <button onClick={triggerTestJourney}>Test Journey (success)</button>
         <button onClick={triggerFailedJourney}>Test Journey (fail)</button>
         <button onClick={flush}>Flush Queue</button>
@@ -518,7 +754,7 @@ After triggering test events and flushing:
 2. Check **Sentry Performance > Traces** and filter by operation `journey.*` for journey spans
 3. Verify milestone attributes appear on spans
 
-## Step 6 — Verify Build
+## Step 7 — Verify Build
 
 After all instrumentation:
 1. Run `npx tsc --noEmit` (or the project's type-check command) and confirm **no new errors** from telemetry files
